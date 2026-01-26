@@ -4,8 +4,11 @@
 #include "math3d.h"
 #include "log.h"
 #include "param.h"
+#ifndef CONFIG_PLATFORM_SITL
 #include "motors.h"
 #include "watchdog.h"
+#include "pm.h"
+#endif
 #include "controller_pid.h"
 #include "controller_mellinger.h"
 #include "controller_indi.h"
@@ -13,8 +16,16 @@
 #include "power_distribution.h"
 #include "rl_tools_adapter.h"
 #include "stabilizer_types.h"
-#include "pm.h"
+#ifndef CONFIG_PLATFORM_SITL
 #include "task.h"
+#endif
+
+#ifdef CONFIG_PLATFORM_SITL
+#define MOTOR_M1 0
+#define MOTOR_M2 1
+#define MOTOR_M3 2
+#define MOTOR_M4 3
+#endif
 
 #define CONTROL_INTERVAL_MS 2
 #define CONTROL_INTERVAL_US (CONTROL_INTERVAL_MS * 1000)
@@ -118,6 +129,9 @@ static uint8_t use_pre_set_warmup;
 static motors_thrust_uncapped_t motorThrustUncapped;
 static motors_thrust_uncapped_t motorThrustBatCompUncapped;
 static motors_thrust_pwm_t motorPwm;
+#ifdef CONFIG_PLATFORM_SITL
+static motors_thrust_pwm_t motorPwmManual;
+#endif
 
 static setpoint_t last_setpoint;
 
@@ -281,20 +295,44 @@ bool controllerOutOfTreeTest(void)
 
 static void batteryCompensation(const motors_thrust_uncapped_t* motorThrustUncapped, motors_thrust_uncapped_t* motorThrustBatCompUncapped)
 {
+#ifndef CONFIG_PLATFORM_SITL
   float supplyVoltage = pmGetBatteryVoltage();
 
   for (int motor = 0; motor < STABILIZER_NR_OF_MOTORS; motor++)
   {
     motorThrustBatCompUncapped->list[motor] = motorsCompensateBatteryVoltage(motor, motorThrustUncapped->list[motor], supplyVoltage);
   }
+#else
+  for (int motor = 0; motor < STABILIZER_NR_OF_MOTORS; motor++)
+  {
+    motorThrustBatCompUncapped->list[motor] = motorThrustUncapped->list[motor];
+  }
+#endif
 }
 static void setMotorRatios(const motors_thrust_pwm_t* motorPwm)
 {
+#ifndef CONFIG_PLATFORM_SITL
   motorsSetRatio(MOTOR_M1, motorPwm->motors.m1);
   motorsSetRatio(MOTOR_M2, motorPwm->motors.m2);
   motorsSetRatio(MOTOR_M3, motorPwm->motors.m3);
   motorsSetRatio(MOTOR_M4, motorPwm->motors.m4);
+#else
+  motorsSetRatio(motorPwm);
+#endif
 }
+
+#ifdef CONFIG_PLATFORM_SITL
+static void setMotorRatio(uint8_t id, uint16_t ratio)
+{
+  motorPwmManual.list[id] = ratio;
+  motorsSetRatio(&motorPwmManual);
+}
+#else
+static void setMotorRatio(uint8_t id, uint16_t ratio)
+{
+  motorsSetRatio(id, ratio);
+}
+#endif
 
 
 static inline void every_500ms(){
@@ -353,7 +391,9 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
   }
 
   last_setpoint = *setpoint;
+  #ifndef CONFIG_PLATFORM_SITL
   watchdogReset();
+  #endif
   control_invocation_interval *= CONTROL_INVOCATION_INTERVAL_ALPHA;
   control_invocation_interval += (1-CONTROL_INVOCATION_INTERVAL_ALPHA) * (now - timestamp_last_control_invocation);
   timestamp_last_control_invocation = now;
@@ -405,7 +445,7 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
   if(prev_set_motors && !set_motors){
     DEBUG_PRINT("Controller deactivated\n");
     for(uint8_t i=0; i<4; i++){
-      motorsSetRatio(motors[i], 0);
+      setMotorRatio(motors[i], 0);
     }
   }
   relative_pos[0] = state->position.x - origin[0];
@@ -544,7 +584,7 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
       float des_percentage = des_rpm / MAX_RPM;
       motor_cmd[i] = des_percentage * UINT16_MAX;
       if(set_motors && use_orig_controller == 0){
-        motorsSetRatio(motors[i], clip((float)motor_cmd[i] / motor_cmd_divider, 0, UINT16_MAX));
+        setMotorRatio(motors[i], clip((float)motor_cmd[i] / motor_cmd_divider, 0, UINT16_MAX));
       }
     }
     int64_t spare_time = CONTROL_INTERVAL_US - (now - timestamp_last_reset) ;
@@ -557,7 +597,7 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
   if(!set_motors){
     if(pre_set_motors){
       for(uint8_t i=0; i<4; i++){
-        motorsSetRatio(motors[i], UINT16_MAX / motor_cmd_divider_warmup);
+        setMotorRatio(motors[i], UINT16_MAX / motor_cmd_divider_warmup);
       }
     }
     else{
@@ -598,7 +638,11 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
       setpoint->attitudeRate.pitch = 0;
       setpoint->attitudeRate.roll = 0;
 
+      #ifdef CONFIG_PLATFORM_SITL
+      setpoint->timestamp = (uint32_t)(usecTimestamp() / 1000);
+      #else
       setpoint->timestamp = xTaskGetTickCount();
+      #endif
       if(use_orig_controller == 1){
         controllerPid(control, setpoint, sensors, state, tick);
       }
@@ -679,7 +723,7 @@ LOG_ADD(LOG_FLOAT, x, &relative_pos[0])
 LOG_ADD(LOG_FLOAT, y, &relative_pos[1])
 LOG_ADD(LOG_FLOAT, z, &relative_pos[2])
 LOG_ADD(LOG_UINT8, sm, &log_set_motors)
-LOG_GROUP_STOP(rltrp)
+LOG_GROUP_STOP(rlttp)
 
 LOG_GROUP_START(rlttp)
 LOG_ADD(LOG_FLOAT, x, &target_pos[0])
@@ -691,5 +735,4 @@ LOG_GROUP_START(rltte)
 LOG_ADD(LOG_FLOAT, x, &pos_error[0])
 LOG_ADD(LOG_FLOAT, y, &pos_error[1])
 LOG_ADD(LOG_FLOAT, z, &pos_error[2])
-LOG_GROUP_STOP(rltre)
-
+LOG_GROUP_STOP(rltte)
