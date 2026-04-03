@@ -4,11 +4,13 @@
 #include "math3d.h"
 #include "log.h"
 #include "param.h"
+
 #ifndef CONFIG_PLATFORM_SITL
 #include "motors.h"
 #include "watchdog.h"
 #include "pm.h"
 #endif
+
 #include "controller_pid.h"
 #include "controller_mellinger.h"
 #include "controller_indi.h"
@@ -33,8 +35,6 @@
 #define BEHIND_SCHEDULE_MESSAGE_MIN_INTERVAL (1000000)
 #define CONTROL_INVOCATION_INTERVAL_ALPHA 0.95f
 #define DEBUG_MEASURE_FORWARD_TIME
-#define MIN_RPM 0
-#define MAX_RPM 21702.1
 #define WAYPOINT_NAVIGATION_NUMBER_OF_POINTS (5)
 #define WARMUP_TIME (1000 * 500)
 typedef enum ControllerState{
@@ -118,6 +118,20 @@ static float    target_height_figure_eight;
 
 static float state_input[13];
 static float action_output[4];
+
+// Action semantics from the latest learning_to_fly actor:
+// [roll_rate_cmd, pitch_rate_cmd, yaw_rate_cmd, thrust_acc_cmd] in normalized [-1, 1].
+static float rl_max_tilt_rate_rad_s = 10.0f;
+static float rl_max_yaw_rate_rad_s = 5.0f;
+static float rl_thrust_acc_min = 0.0f;
+static float rl_thrust_acc_max = 19.62f;
+static float rl_hover_thrust = 32767.0f;
+
+static float rl_cmd_rate_roll_rad_s = 0.0f;
+static float rl_cmd_rate_pitch_rad_s = 0.0f;
+static float rl_cmd_rate_yaw_rad_s = 0.0f;
+static float rl_cmd_thrust_acc = 9.81f;
+static uint16_t rl_cmd_thrust = 0;
 
 const uint8_t motors[4] = {MOTOR_M1, MOTOR_M2, MOTOR_M3, MOTOR_M4};
 static uint8_t set_motors_overwrite = 0;
@@ -575,18 +589,32 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
         DEBUG_PRINT("rl_tools_control took %lldus\n", after - before);
       }
     }
+
+    // Convert normalized actor outputs to body rates [rad/s] + thrust acceleration [m/s^2].
+    rl_cmd_rate_roll_rad_s = clip(action_output[0], -1.0f, 1.0f) * rl_max_tilt_rate_rad_s;
+    rl_cmd_rate_pitch_rad_s = clip(action_output[1], -1.0f, 1.0f) * rl_max_tilt_rate_rad_s;
+    rl_cmd_rate_yaw_rad_s = clip(action_output[2], -1.0f, 1.0f) * rl_max_yaw_rate_rad_s;
+
+    float thrust_action = clip(action_output[3], -1.0f, 1.0f);
+    float thrust_action_pp = (thrust_action + 1.0f) / 2.0f;
+    rl_cmd_thrust_acc = thrust_action_pp * (rl_thrust_acc_max - rl_thrust_acc_min) + rl_thrust_acc_min;
+
+    // Map thrust acceleration command to Crazyflie legacy thrust command.
+    float thrust_cmd_f = (rl_cmd_thrust_acc / 9.81f) * rl_hover_thrust;
+    rl_cmd_thrust = (uint16_t)clip(thrust_cmd_f, 0.0f, (float)UINT16_MAX);
+
+    // Keep legacy motor command logs populated for existing tooling.
     for(uint8_t i=0; i<4; i++){
+      motor_cmd[i] = rl_cmd_thrust;
       if (tick % (CONTROL_INTERVAL_MS * 10000) == 0){
         DEBUG_PRINT("action_output[%d]: %f\n", i, action_output[i]);
       }
-      float a_pp = (action_output[i] + 1)/2;
-      float des_rpm = (MAX_RPM - MIN_RPM) * a_pp + MIN_RPM;
-      float des_percentage = des_rpm / MAX_RPM;
-      motor_cmd[i] = des_percentage * UINT16_MAX;
-      if(set_motors && use_orig_controller == 0){
-        setMotorRatio(motors[i], clip((float)motor_cmd[i] / motor_cmd_divider, 0, UINT16_MAX));
-      }
     }
+    if (tick % (CONTROL_INTERVAL_MS * 10000) == 0){
+      DEBUG_PRINT("RL cmd rates [rad/s]: roll=%f pitch=%f yaw=%f\n", rl_cmd_rate_roll_rad_s, rl_cmd_rate_pitch_rad_s, rl_cmd_rate_yaw_rad_s);
+      DEBUG_PRINT("RL cmd thrust acc/thrust: %f m/s^2 -> %u\n", rl_cmd_thrust_acc, rl_cmd_thrust);
+    }
+
     int64_t spare_time = CONTROL_INTERVAL_US - (now - timestamp_last_reset) ;
     if(spare_time < 0 && (now - timestamp_last_behind_schedule_message > BEHIND_SCHEDULE_MESSAGE_MIN_INTERVAL)){
       DEBUG_PRINT("Learned Controller is behind schedule: %lldus/%dus\n", (int64_t)(now-timestamp_last_reset), CONTROL_INTERVAL_US);
@@ -609,7 +637,52 @@ void controllerOutOfTree(control_t *control, setpoint_t *setpoint, const sensorD
     }
   }
   else{
-    if(use_orig_controller >= 1){
+    if(use_orig_controller == 0){
+      // Feed rate + thrust commands to the firmware PID rate controller.
+      setpoint->mode.x = modeDisable;
+      setpoint->mode.y = modeDisable;
+      setpoint->mode.z = modeDisable;
+      setpoint->mode.roll = modeVelocity;
+      setpoint->mode.pitch = modeVelocity;
+      setpoint->mode.yaw = modeVelocity;
+      setpoint->mode.quat = modeDisable;
+
+      setpoint->attitudeRate.roll = degrees(rl_cmd_rate_roll_rad_s);
+      setpoint->attitudeRate.pitch = degrees(rl_cmd_rate_pitch_rad_s);
+      setpoint->attitudeRate.yaw = degrees(rl_cmd_rate_yaw_rad_s);
+      setpoint->thrust = rl_cmd_thrust;
+
+      setpoint->attitude.roll = 0;
+      setpoint->attitude.pitch = 0;
+      setpoint->attitude.yaw = 0;
+      setpoint->attitudeQuaternion.w = 1;
+      setpoint->attitudeQuaternion.x = 0;
+      setpoint->attitudeQuaternion.y = 0;
+      setpoint->attitudeQuaternion.z = 0;
+
+      setpoint->position.x = target_pos[0];
+      setpoint->position.y = target_pos[1];
+      setpoint->position.z = target_pos[2];
+      setpoint->velocity.x = target_vel[0];
+      setpoint->velocity.y = target_vel[1];
+      setpoint->velocity.z = target_vel[2];
+      setpoint->acceleration.x = 0;
+      setpoint->acceleration.y = 0;
+      setpoint->acceleration.z = 0;
+
+      #ifdef CONFIG_PLATFORM_SITL
+      setpoint->timestamp = (uint32_t)(usecTimestamp() / 1000);
+      #else
+      setpoint->timestamp = xTaskGetTickCount();
+      #endif
+
+      controllerPid(control, setpoint, sensors, state, tick);
+      powerDistribution(control, &motorThrustUncapped);
+      batteryCompensation(&motorThrustUncapped, &motorThrustBatCompUncapped);
+      powerDistributionCap(&motorThrustBatCompUncapped, &motorPwm);
+      setMotorRatios(&motorPwm);
+    }
+    else{
       setpoint->mode.x = modeAbs;
       setpoint->mode.y = modeAbs;
       setpoint->mode.z = modeAbs;
@@ -705,6 +778,11 @@ PARAM_ADD(PARAM_FLOAT, vdlfe, &vel_distance_limit_figure_eight)
 PARAM_ADD(PARAM_FLOAT, pdlm,  &pos_distance_limit_mellinger)
 PARAM_ADD(PARAM_FLOAT, vdlm,  &vel_distance_limit_mellinger)
 PARAM_ADD(PARAM_UINT8, orig, &use_orig_controller)
+PARAM_ADD(PARAM_FLOAT, rlrmax, &rl_max_tilt_rate_rad_s)
+PARAM_ADD(PARAM_FLOAT, rlymax, &rl_max_yaw_rate_rad_s)
+PARAM_ADD(PARAM_FLOAT, rltmin, &rl_thrust_acc_min)
+PARAM_ADD(PARAM_FLOAT, rltmax, &rl_thrust_acc_max)
+PARAM_ADD(PARAM_FLOAT, rlhov, &rl_hover_thrust)
 PARAM_ADD(PARAM_UINT8, mei, &mellinger_enable_integrators)
 PARAM_ADD(PARAM_FLOAT, vcmdm, &velocity_cmd_multiplier)
 PARAM_ADD(PARAM_FLOAT, vcmdp, &velocity_cmd_p_term)
